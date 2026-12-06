@@ -410,5 +410,21 @@ class ListMarkerTests(unittest.TestCase):
         self.assertTrue(buf.getvalue().startswith(ccpick.PIN_GLYPH))
 
 
+class LauncherCommandTests(unittest.TestCase):
+    def test_default_is_claude(self):
+        cmd = ccpick.launcher_command({})
+        self.assertEqual(len(cmd), 1)
+        self.assertTrue(os.path.basename(cmd[0]).lower().startswith("claude"))
+
+    def test_blank_value_falls_back_to_claude(self):
+        cmd = ccpick.launcher_command({"CCPICK_LAUNCHER": "   "})
+        self.assertTrue(os.path.basename(cmd[0]).lower().startswith("claude"))
+
+    def test_wrapper_with_quoted_path(self):
+        cmd = ccpick.launcher_command(
+            {"CCPICK_LAUNCHER": 'pwsh -NoProfile -File "C:/Users/a b/.claude/mcp/bin/cc.ps1"'})
+        self.assertEqual(cmd, ["pwsh", "-NoProfile", "-File", "C:/Users/a b/.claude/mcp/bin/cc.ps1"])
+
+
 if __name__ == "__main__":
     unittest.main()

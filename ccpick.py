@@ -18,6 +18,7 @@ import glob
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1180,10 +1181,26 @@ def interactive_select(metas, initial_query="", sort_mode="recent",
 # --------------------------------------------------------------------------- #
 # Launch
 # --------------------------------------------------------------------------- #
+def launcher_command(environ=None):
+    """The command that starts Claude Code, before ``--resume <id>``.
+
+    ``claude`` on PATH by default. ``CCPICK_LAUNCHER`` replaces it with a
+    wrapper, for example one that adds MCP server groups:
+    ``pwsh -NoProfile -File "C:\\Users\\me\\.claude\\mcp\\bin\\cc.ps1"``.
+    Split like a shell command line; quotes group a path with spaces.
+    """
+    environ = os.environ if environ is None else environ
+    raw = (environ.get("CCPICK_LAUNCHER") or "").strip()
+    if not raw:
+        return [shutil.which("claude") or "claude"]
+    parts = shlex.split(raw, posix=(os.name != "nt"))
+    return [p[1:-1] if len(p) > 1 and p[0] == p[-1] == '"' else p for p in parts]
+
+
 def resume(meta, no_launch=False):
     cwd = meta["cwd"]
     sid = meta["sessionId"]
-    exe = shutil.which("claude") or "claude"
+    exe = launcher_command()
     missing = not cwd or not os.path.isdir(cwd)
 
     if no_launch:
@@ -1204,7 +1221,7 @@ def resume(meta, no_launch=False):
 
     sys.stderr.write(f"resuming {sid}\n  in {cwd}\n")
     try:
-        return subprocess.run([exe, "--resume", sid], cwd=cwd).returncode
+        return subprocess.run(exe + ["--resume", sid], cwd=cwd).returncode
     except FileNotFoundError:
         sys.stderr.write(
             "error: could not find the 'claude' executable on PATH.\n"
