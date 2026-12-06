@@ -49,7 +49,7 @@ session interactively, then resumes it in its original directory.
 - Sorted by last activity by default; cycle sort with Tab (recent / oldest / project / title)
 - Shows title (custom name, then AI title, then first prompt), relative time, project and branch
 - Footer preview of the selected session's directory and first prompt
-- On select: launches `claude --resume <id>` in the session's original directory
+- On select: launches `claude --resume <id>` in the session's original directory. Set `CCPICK_LAUNCHER` to start a wrapper instead of `claude`, for example one that adds MCP servers; it is split like a command line and `--resume <id>` is appended
 - Head+tail parsing never loads multi-MB transcripts fully; results cached by mtime+size so repeat launches are instant
 - Zero third-party dependencies (Python 3 standard library), works on Windows and POSIX
 - Delete a session to a recoverable trash folder (`Delete` key); browse/restore trash with `--trash`; auto-purges after a configurable retention period
