@@ -426,5 +426,228 @@ class LauncherCommandTests(unittest.TestCase):
         self.assertEqual(cmd, ["pwsh", "-NoProfile", "-File", "C:/Users/a b/.claude/mcp/bin/cc.ps1"])
 
 
+
+def _write_groups(d):
+    files = {
+        "core.json": {"mcpServers": {
+            "web": {"type": "http", "url": "http://127.0.0.1:1/mcp"},
+            "gh": {"type": "http", "url": "https://example.invalid/mcp"},
+        }},
+        "home.json": {"mcpServers": {
+            "lights": {"command": "uvx", "args": ["lights"]},
+            "logs": {"type": "http", "url": "https://logs.example.invalid/mcp"},
+        }},
+        "_off.json": {"mcpServers": {"hidden": {"command": "x"}}},
+        "empty.json": {"mcpServers": {}},
+    }
+    for name, data in files.items():
+        with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+            json.dump(data, f)
+
+
+class McpGroupTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        _write_groups(self.tmp.name)
+        self.groups = ccpick.load_groups(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_underscore_and_empty_files_skipped_default_first(self):
+        self.assertEqual([g for g, _ in self.groups], ["core", "home"])
+
+    def test_mcp_dir_needs_existing_folder(self):
+        self.assertIsNone(ccpick.mcp_dir({}))
+        self.assertIsNone(ccpick.mcp_dir({"CCPICK_MCP_DIR": os.path.join(self.tmp.name, "nope")}))
+        self.assertEqual(ccpick.mcp_dir({"CCPICK_MCP_DIR": self.tmp.name}), self.tmp.name)
+
+    def test_default_selection_is_core(self):
+        self.assertEqual(ccpick.default_selection(self.groups, {}), {"core/web", "core/gh"})
+        self.assertEqual(ccpick.default_selection(self.groups, {"CCPICK_MCP_DEFAULT": ""}), set())
+
+    def test_resolve_tokens(self):
+        chosen, rest = ccpick.resolve_tokens(self.groups, ["home", "core/gh", "lights", "-r", "--model", "opus"])
+        self.assertEqual(chosen, ["home/lights", "home/logs", "core/gh", "home/lights"])
+        self.assertEqual(rest, ["-r", "--model", "opus"])
+
+    def test_unknown_group_server_pair_is_passed_through(self):
+        chosen, rest = ccpick.resolve_tokens(self.groups, ["core/lights"])
+        self.assertEqual((chosen, rest), ([], ["core/lights"]))
+
+    def test_build_config_only_selected(self):
+        cfg = ccpick.build_mcp_config(self.groups, {"core/gh", "home/lights"})
+        self.assertEqual(list(cfg["mcpServers"]), ["gh", "lights"])
+        self.assertEqual(cfg["mcpServers"]["lights"]["command"], "uvx")
+
+    def test_local_port(self):
+        self.assertEqual(ccpick.local_port({"url": "http://127.0.0.1:1/mcp"}), ("127.0.0.1", 1))
+        self.assertIsNone(ccpick.local_port({"url": "https://example.invalid/mcp"}))
+        self.assertIsNone(ccpick.local_port({"command": "uvx"}))
+
+    def test_summary(self):
+        self.assertEqual(ccpick.mcp_summary(self.groups, {"core/web", "core/gh", "home/logs"}, False),
+                         "core, home/logs")
+        self.assertEqual(ccpick.mcp_summary(self.groups, set(), True), "none (strict)")
+
+
+class McpStateTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        _write_groups(self.tmp.name)
+        self.groups = ccpick.load_groups(self.tmp.name)
+        self.path = os.path.join(self.tmp.name, "state.json")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_unknown_folder_gets_defaults(self):
+        state = ccpick.load_mcp_state(self.path)
+        sel, strict = ccpick.remembered_selection(state, self.groups, self.tmp.name)
+        self.assertEqual((sel, strict), ({"core/web", "core/gh"}, False))
+
+    def test_round_trip_drops_vanished_servers(self):
+        state = ccpick.load_mcp_state(self.path)
+        ccpick.remember_selection(state, self.tmp.name, {"home/logs", "gone/x"}, True)
+        ccpick.save_mcp_state(state, self.path)
+        again = ccpick.load_mcp_state(self.path)
+        sel, strict = ccpick.remembered_selection(again, self.groups, self.tmp.name)
+        self.assertEqual((sel, strict), ({"home/logs"}, True))
+
+    def test_corrupt_state_starts_empty(self):
+        with open(self.path, "w") as f:
+            f.write("{not json")
+        self.assertEqual(ccpick.load_mcp_state(self.path)["folders"], {})
+
+
+class EnvFileTests(unittest.TestCase):
+    def test_parse(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "s.env")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("# comment\n\nA=1\nB = x=y\nnoequals\n")
+            self.assertEqual(ccpick.load_env_file(p), {"A": "1", "B": " x=y"})
+
+
+class NewArgsTests(unittest.TestCase):
+    def test_flags_and_words(self):
+        flags, words = ccpick.split_new_args(["--new", "home", "-Only", "-r", "--", "--pick"])
+        self.assertEqual(flags, {"only"})
+        self.assertEqual(words, ["home", "-r", "--pick"])
+
+    def test_powershell_spellings(self):
+        flags, _ = ccpick.split_new_args(["-Pick", "-List", "--no-launch"])
+        self.assertEqual(flags, {"pick", "list", "no_launch"})
+
+
+class McpPanelTests(unittest.TestCase):
+    """Drive the panel with a scripted key sequence; no TTY needed."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        _write_groups(self.tmp.name)
+        self.groups = ccpick.load_groups(self.tmp.name)
+        self._saved = (ccpick.read_key, ccpick._write, ccpick.port_open)
+        ccpick._write = lambda s: None
+        ccpick.port_open = lambda *a, **k: False
+
+    def tearDown(self):
+        ccpick.read_key, ccpick._write, ccpick.port_open = self._saved
+        self.tmp.cleanup()
+
+    def run_keys(self, keys, selected=None, strict=False):
+        it = iter(keys)
+        ccpick.read_key = lambda: next(it)
+        sel = ccpick.default_selection(self.groups) if selected is None else selected
+        return ccpick.mcp_panel(self.groups, sel, strict, "test")
+
+    def test_enter_keeps_selection(self):
+        self.assertEqual(self.run_keys([ccpick.K_ENTER]), ({"core/web", "core/gh"}, False))
+
+    def test_esc_backs_out(self):
+        self.assertIsNone(self.run_keys([ccpick.K_ESC]))
+
+    def test_space_on_group_toggles_whole_group(self):
+        sel, _ = self.run_keys([ccpick.K_DOWN, " ", ccpick.K_ENTER])
+        self.assertEqual(sel, {"core/web", "core/gh", "home/lights", "home/logs"})
+
+    def test_expand_and_toggle_one_server(self):
+        # core expanded: rows are core, web, gh, home; untick gh
+        sel, _ = self.run_keys([ccpick.K_RIGHT, ccpick.K_DOWN, ccpick.K_DOWN, " ", ccpick.K_ENTER])
+        self.assertEqual(sel, {"core/web"})
+
+    def test_left_on_server_collapses_to_group(self):
+        sel, _ = self.run_keys([ccpick.K_RIGHT, ccpick.K_DOWN, ccpick.K_LEFT, " ", ccpick.K_ENTER])
+        self.assertEqual(sel, set())
+
+    def test_all_none_default_strict(self):
+        self.assertEqual(self.run_keys(["0", ccpick.K_ENTER]), (set(), False))
+        self.assertEqual(len(self.run_keys(["a", ccpick.K_ENTER])[0]), 4)
+        self.assertEqual(self.run_keys(["s", ccpick.K_ENTER])[1], True)
+        self.assertEqual(self.run_keys(["d", ccpick.K_ENTER], selected=set(), strict=True),
+                         ({"core/web", "core/gh"}, False))
+
+
+class LaunchTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        _write_groups(self.tmp.name)
+        self.groups = ccpick.load_groups(self.tmp.name)
+        self._saved = (ccpick.MCP_LAUNCH_DIR, ccpick.subprocess.run)
+        ccpick.MCP_LAUNCH_DIR = os.path.join(self.tmp.name, "launch")
+        self.calls = []
+
+        class R:
+            returncode = 0
+
+        def fake_run(cmd, **kw):
+            self.calls.append((cmd, kw))
+            if "--mcp-config" in cmd:
+                with open(cmd[cmd.index("--mcp-config") + 1], encoding="utf-8") as f:
+                    self.config = json.load(f)
+            return R()
+
+        ccpick.subprocess.run = fake_run
+
+    def tearDown(self):
+        ccpick.MCP_LAUNCH_DIR, ccpick.subprocess.run = self._saved
+        self.tmp.cleanup()
+
+    def test_new_session_with_servers_and_secrets(self):
+        secrets = os.path.join(self.tmp.name, "s.env")
+        with open(secrets, "w") as f:
+            f.write("TOKEN_X=abc\n")
+        os.environ["CCPICK_SECRETS"] = secrets
+        try:
+            rc = ccpick.launch(self.tmp.name, None, self.groups, ({"home/lights"}, True), ["-r"])
+        finally:
+            del os.environ["CCPICK_SECRETS"]
+        self.assertEqual(rc, 0)
+        cmd, kw = self.calls[-1]
+        self.assertNotIn("--resume", cmd)
+        self.assertIn("--strict-mcp-config", cmd)
+        self.assertEqual(cmd[-1], "-r")
+        self.assertEqual(kw["env"]["TOKEN_X"], "abc")
+        self.assertEqual(list(self.config["mcpServers"]), ["lights"])
+        self.assertEqual(os.listdir(ccpick.MCP_LAUNCH_DIR), [])  # config removed after exit
+
+    def test_prelaunch_only_for_local_http(self):
+        os.environ["CCPICK_PRELAUNCH"] = "prelaunch-cmd --quiet"
+        try:
+            ccpick.launch(self.tmp.name, "sid", self.groups, ({"home/lights"}, False))
+            self.assertEqual(len(self.calls), 1)
+            ccpick.launch(self.tmp.name, "sid", self.groups, ({"core/web"}, False))
+            self.assertEqual(self.calls[1][0], ["prelaunch-cmd", "--quiet"])
+            self.assertIn("--resume", self.calls[2][0])
+        finally:
+            del os.environ["CCPICK_PRELAUNCH"]
+
+    def test_plain_resume_has_no_mcp_args(self):
+        ccpick.launch(self.tmp.name, "sid")
+        cmd, kw = self.calls[-1]
+        self.assertEqual(cmd[-2:], ["--resume", "sid"])
+        self.assertNotIn("--mcp-config", cmd)
+        self.assertIsNone(kw["env"])
+
 if __name__ == "__main__":
     unittest.main()
