@@ -49,7 +49,8 @@ session interactively, then resumes it in its original directory.
 - Sorted by last activity by default; cycle sort with Tab (recent / oldest / project / title)
 - Shows title (custom name, then AI title, then first prompt), relative time, project and branch
 - Footer preview of the selected session's directory and first prompt
-- On select: launches `claude --resume <id>` in the session's original directory. Set `CCPICK_LAUNCHER` to start a wrapper instead of `claude`, for example one that adds MCP servers; it is split like a command line and `--resume <id>` is appended
+- On select: launches `claude --resume <id>` in the session's original directory. Set `CCPICK_LAUNCHER` to start a wrapper instead of `claude`; it is split like a command line and the arguments are appended
+- Optional MCP server picker: choose which MCP server groups, or single servers, a session starts with, and start new sessions with `ccpick --new` (see [MCP server selection](#mcp-server-selection))
 - Head+tail parsing never loads multi-MB transcripts fully; results cached by mtime+size so repeat launches are instant
 - Zero third-party dependencies (Python 3 standard library), works on Windows and POSIX
 - Delete a session to a recoverable trash folder (`Delete` key); browse/restore trash with `--trash`; auto-purges after a configurable retention period
@@ -83,11 +84,81 @@ python ccpick.py --refresh       # ignore the cache and rescan
 | Home / End | jump to top / bottom |
 | Tab | cycle sort mode |
 | Backspace | edit filter |
-| Enter | resume selected session |
+| Enter | resume selected session (with MCP selection on: choose servers first) |
 | Delete | delete the highlighted session (moves to trash; permanently removes in `--trash` mode) |
 | `.` then `p` | pin / unpin the highlighted session (top group, capped) |
 | `.` then `b` | save / unsave the highlighted session ("save for later" group) |
+| `.` then `r` | resume with the MCP servers last used in that folder, skipping the server panel |
+| `.` then `n` | start a new session in the highlighted session's folder |
 | Esc / Ctrl-C | cancel |
+
+## MCP server selection
+
+Off unless `CCPICK_MCP_DIR` is set. Point it at a folder of MCP config files,
+one per group, each in the shape Claude Code's `--mcp-config` reads:
+
+```
+mcp/
+  core.json       {"mcpServers": {"github": {...}, "playwright": {...}}}
+  homelab.json    {"mcpServers": {"home-assistant": {...}}}
+  _off.json       files starting with "_" are never offered
+```
+
+Choosing a session then opens a panel listing the groups. Expand a group to
+pick single servers. ccpick writes one temporary config holding only the
+chosen servers, starts Claude Code with `--mcp-config <file>` (plus
+`--strict-mcp-config` in strict mode), and removes the file when Claude Code
+exits. `${VAR}` references in the files stay as they are; Claude Code expands
+them.
+
+| Key (panel) | Action |
+| --- | --- |
+| Up / Down, PgUp / PgDn, Home / End | move |
+| Space | toggle the group or server under the cursor |
+| Right / Left | expand / collapse a group |
+| `a` / `0` | select all / none |
+| `d` | back to the default selection |
+| `s` | strict mode: only the chosen servers, without plugin servers or claude.ai connectors |
+| Enter | launch |
+| Esc | back to the session list |
+
+The panel marks a server "not running" when its URL points at this machine
+and nothing listens on the port. The selection is saved per folder in
+`~/.claude/ccpick-mcp.json` and preselected next time; a folder with no saved
+selection starts with the default groups.
+
+Environment variables:
+
+| Variable | Meaning |
+| --- | --- |
+| `CCPICK_MCP_DIR` | folder of group files; turns the feature on |
+| `CCPICK_MCP_DEFAULT` | comma-separated default groups (default: `core`) |
+| `CCPICK_SECRETS` | `KEY=VALUE` file loaded into Claude Code's environment only, for `${VAR}` references |
+| `CCPICK_PRELAUNCH` | command run before launch when a chosen server is an HTTP server on this machine, for example a script that starts shared servers |
+
+### New sessions: `ccpick --new`
+
+`ccpick --new` starts a new session in the current folder without the
+session list. Words that name a group (`homelab`), a group's server
+(`homelab/wazuh`) or a server (`wazuh`) are added to the default groups;
+everything else goes to Claude Code unchanged.
+
+```
+ccpick --new                         # default groups
+ccpick --new homelab browser         # default groups + homelab + browser
+ccpick --new homelab -r              # same, resuming the folder's last conversation
+ccpick --new --only extras           # extras only, strict
+ccpick --new --pick                  # open the panel first
+ccpick --new --list-mcp              # list groups and servers
+ccpick --new homelab -- --pick       # everything after -- goes to Claude Code
+```
+
+The flags also accept `-Only`, `-Pick` and `-List`. A short shell function
+makes this a one-word command, for example in PowerShell:
+
+```powershell
+function cc { & python "C:\path\to\ccpick.py" --new @args }
+```
 
 ## Install as a `ccpick` quick command
 
@@ -143,12 +214,18 @@ ln -s /path/to/claude-session-picker/ccpick.sh ~/.local/bin/ccpick
 | `--trash` | browse trash instead of live sessions (`Enter` restores, `Delete` permanently removes) |
 | `--purge-after N` | trash retention in days before auto-purge (default: 30) |
 | `--max-pins N` | maximum pinned sessions (default: 3) |
+| `--new ...` | start a new session in the current folder instead (see [New sessions](#new-sessions-ccpick---new)) |
 
 ## Notes
 
 - The picker launches `claude --resume <id>` with the working directory set to
   the session's recorded `cwd`. If that directory no longer exists it prints the
   manual resume command instead.
+- Claude Code reads MCP servers only at start, so changing them means quitting
+  and resuming from ccpick with another selection.
+- With `--no-launch` the temporary MCP config is kept so the printed command
+  works; leftover `launch-*` files in `~/.claude/ccpick-mcp/` older than a day
+  are removed on the next launch.
 - The metadata cache lives at `~/.claude/ccpick-cache.json` and is rebuilt from
   scratch each run (stale entries for deleted sessions are dropped), reusing
   entries whose file mtime and size are unchanged.

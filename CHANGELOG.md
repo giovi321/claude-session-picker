@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.3.0
+
+- MCP server picker, off unless `CCPICK_MCP_DIR` points at a folder of group config files: choosing a session opens a panel to select groups or single servers (Space, Right/Left, `a`, `0`, `d`, `s` for strict mode), saved per folder in `~/.claude/ccpick-mcp.json`
+- `.` then `r` resumes with the folder's last selection; `.` then `n` starts a new session in the highlighted session's folder
+- `ccpick --new [groups/servers] [--only] [--pick] [--list-mcp] [claude arguments]` starts a new session in the current folder
+- `CCPICK_SECRETS` loads a `KEY=VALUE` file into Claude Code's environment; `CCPICK_PRELAUNCH` runs a command first when a chosen server is a local HTTP server; `CCPICK_MCP_DEFAULT` sets the default groups
+- Left and Right arrow keys are now read on Windows and POSIX
+
 ## v0.2.0
 
 - Pin sessions to a capped top group (`--max-pins N`, default 3) and save others to an unlimited "save for later" group, toggled in the picker with `.` then `p` / `b` (a `.=pin/save` hint shows in the header); state persists in `~/.claude/ccpick-marks.json`, separate from the disposable metadata cache

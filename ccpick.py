@@ -20,10 +20,12 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import time
 import unicodedata
+from urllib.parse import urlparse
 from datetime import datetime, timezone
 
 HOME = os.path.expanduser("~")
@@ -33,6 +35,9 @@ CACHE_PATH = os.path.join(HOME, ".claude", "ccpick-cache.json")
 CACHE_VERSION = 3
 MARKS_PATH = os.path.join(HOME, ".claude", "ccpick-marks.json")
 MARKS_VERSION = 1
+MCP_STATE_PATH = os.path.join(HOME, ".claude", "ccpick-mcp.json")
+MCP_STATE_VERSION = 1
+MCP_LAUNCH_DIR = os.path.join(HOME, ".claude", "ccpick-mcp")
 
 # How much of each transcript to read from each end. Titles/first-prompt/cwd
 # live near the start; the latest ai-title and last timestamp live near the end.
@@ -815,6 +820,7 @@ K_UP, K_DOWN, K_PGUP, K_PGDN, K_HOME, K_END = (
 )
 K_ENTER, K_ESC, K_BS, K_TAB, K_CTRLC = "ENTER", "ESC", "BS", "TAB", "CTRLC"
 K_DEL = "DEL"
+K_LEFT, K_RIGHT = "LEFT", "RIGHT"
 
 
 if os.name == "nt":
@@ -823,8 +829,8 @@ if os.name == "nt":
     _WIN_SPECIAL = {
         "H": K_UP,
         "P": K_DOWN,
-        "K": None,
-        "M": None,
+        "K": K_LEFT,
+        "M": K_RIGHT,
         "I": K_PGUP,
         "Q": K_PGDN,
         "G": K_HOME,
@@ -859,6 +865,8 @@ else:
     _POSIX_SEQ = {
         "[A": K_UP,
         "[B": K_DOWN,
+        "[C": K_RIGHT,
+        "[D": K_LEFT,
         "[3~": K_DEL,
         "[5~": K_PGUP,
         "[6~": K_PGDN,
@@ -932,7 +940,8 @@ def _write(s):
 
 
 def render(display_rows, sel, cursor, top, query, sort_mode, height, cols,
-           marks, show_markers, action_mode, notice, trash_mode=False):
+           marks, show_markers, action_mode, notice, trash_mode=False,
+           launch_keys=False):
     out = [CSI + "H"]  # cursor home
     total = len(sel)  # selectable sessions, not display rows
     hint = "" if trash_mode else "  .=pin/save"
@@ -990,7 +999,8 @@ def render(display_rows, sel, cursor, top, query, sort_mode, height, cols,
     # Footer line 1: action prompt / transient notice / detail of highlighted row.
     out.append(CSI + "2K")
     if action_mode:
-        out.append(BOLD + clip("· [p]in  [b]ookmark   Esc", cols) + RESET + "\r\n")
+        extra = "  [r]esume with last servers  [n]ew session here" if launch_keys else ""
+        out.append(BOLD + clip("· [p]in  [b]ookmark" + extra + "   Esc", cols) + RESET + "\r\n")
     elif notice:
         out.append(BOLD + clip("· " + notice, cols) + RESET + "\r\n")
     elif cur_row >= 0:
@@ -1024,9 +1034,334 @@ def confirm_prompt(message, cols):
     return key in ("y", "Y")
 
 
+# --------------------------------------------------------------------------- #
+# MCP server selection
+# --------------------------------------------------------------------------- #
+# Optional. When CCPICK_MCP_DIR names a folder of MCP config files (one JSON
+# file per group, each holding {"mcpServers": {...}}), ccpick lets you choose
+# which groups or single servers a session starts with. Files whose name
+# starts with "_" are never offered. Nothing here runs when the variable is
+# unset, and ccpick then behaves as a plain resume picker.
+
+
+def mcp_dir(environ=None):
+    environ = os.environ if environ is None else environ
+    raw = (environ.get("CCPICK_MCP_DIR") or "").strip()
+    if not raw:
+        return None
+    d = os.path.expanduser(raw)
+    return d if os.path.isdir(d) else None
+
+
+def default_groups(environ=None):
+    """Groups preselected for a folder with no saved selection."""
+    environ = os.environ if environ is None else environ
+    raw = environ.get("CCPICK_MCP_DEFAULT")
+    if raw is None:
+        raw = "core"
+    return [g.strip() for g in raw.split(",") if g.strip()]
+
+
+def load_groups(directory):
+    """Return [(group, {server: config})], the default groups first, then
+    the rest by name. Unreadable or empty files are skipped with a warning."""
+    groups = []
+    for path in sorted(glob.glob(os.path.join(directory, "*.json"))):
+        name = os.path.splitext(os.path.basename(path))[0]
+        if name.startswith("_"):
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                servers = json.load(f).get("mcpServers") or {}
+        except (OSError, ValueError, AttributeError) as e:
+            sys.stderr.write(f"warning: skipping MCP group file {path}: {e}\n")
+            continue
+        if servers:
+            groups.append((name, dict(servers)))
+    first = default_groups()
+    groups.sort(key=lambda g: (first.index(g[0]) if g[0] in first else len(first), g[0]))
+    return groups
+
+
+def all_keys(groups):
+    return [f"{g}/{s}" for g, servers in groups for s in servers]
+
+
+def default_selection(groups, environ=None):
+    wanted = set(default_groups(environ))
+    return {f"{g}/{s}" for g, servers in groups if g in wanted for s in servers}
+
+
+def resolve_tokens(groups, tokens):
+    """Split command-line tokens into (selected keys, leftover tokens).
+
+    A token selects a whole group ("homelab"), one server of a group
+    ("homelab/wazuh") or one server by its bare name ("wazuh"). Anything
+    else is left over, to be passed to Claude Code unchanged."""
+    by_group = {g: servers for g, servers in groups}
+    by_server = {}
+    for g, servers in groups:
+        for s in servers:
+            by_server.setdefault(s, f"{g}/{s}")
+    chosen, rest = [], []
+    for t in tokens:
+        if t in by_group:
+            chosen += [f"{t}/{s}" for s in by_group[t]]
+        elif "/" in t and t.split("/", 1)[0] in by_group and t.split("/", 1)[1] in by_group[t.split("/", 1)[0]]:
+            chosen.append(t)
+        elif t in by_server:
+            chosen.append(by_server[t])
+        else:
+            rest.append(t)
+    return chosen, rest
+
+
+def server_config(groups, key):
+    g, s = key.split("/", 1)
+    for name, servers in groups:
+        if name == g:
+            return servers.get(s)
+    return None
+
+
+def build_mcp_config(groups, selected):
+    """One {"mcpServers": {...}} holding only the selected servers, in group
+    order. ${VAR} references stay as they are; Claude Code expands them."""
+    out = {}
+    for g, servers in groups:
+        for s, cfg in servers.items():
+            if f"{g}/{s}" in selected:
+                out[s] = cfg
+    return {"mcpServers": out}
+
+
+def server_kind(cfg):
+    if not isinstance(cfg, dict):
+        return "?", ""
+    if cfg.get("url"):
+        u = urlparse(cfg["url"])
+        return cfg.get("type") or "http", u.netloc or cfg["url"]
+    cmd = cfg.get("command") or ""
+    return "stdio", os.path.basename(str(cmd))
+
+
+def local_port(cfg):
+    """(host, port) when the server is an HTTP server on this machine."""
+    if not isinstance(cfg, dict) or not cfg.get("url"):
+        return None
+    u = urlparse(cfg["url"])
+    if u.hostname not in ("127.0.0.1", "localhost", "::1"):
+        return None
+    port = u.port or (443 if u.scheme == "https" else 80)
+    return u.hostname, port
+
+
+def port_open(host, port, timeout=0.2):
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def state_key(cwd):
+    return os.path.normcase(os.path.abspath(cwd)) if cwd else ""
+
+
+def load_mcp_state(path=None):
+    path = path or MCP_STATE_PATH
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if data.get("version") == MCP_STATE_VERSION and isinstance(data.get("folders"), dict):
+            return data
+    except (OSError, ValueError, AttributeError):
+        pass
+    return {"version": MCP_STATE_VERSION, "folders": {}}
+
+
+def save_mcp_state(state, path=None):
+    path = path or MCP_STATE_PATH
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=1)
+        os.replace(tmp, path)
+    except OSError as e:
+        sys.stderr.write(f"warning: could not save MCP selection: {e}\n")
+
+
+def remembered_selection(state, groups, cwd):
+    """(selected keys, strict) saved for this folder, else the defaults.
+    Keys whose server no longer exists are dropped."""
+    entry = state["folders"].get(state_key(cwd))
+    if not entry:
+        return default_selection(groups), False
+    valid = set(all_keys(groups))
+    return {k for k in entry.get("servers", []) if k in valid}, bool(entry.get("strict"))
+
+
+def remember_selection(state, cwd, selected, strict):
+    state["folders"][state_key(cwd)] = {"servers": sorted(selected), "strict": bool(strict)}
+
+
+def load_env_file(path):
+    """KEY=VALUE lines; blank lines and # comments are skipped."""
+    out = {}
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.rstrip("\r\n")
+            if not line.strip() or line.lstrip().startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            out[k.strip()] = v
+    return out
+
+
+def mcp_rows(groups, expanded):
+    rows = []
+    for g, servers in groups:
+        rows.append(("group", g, None))
+        if g in expanded:
+            rows += [("server", g, s) for s in servers]
+    return rows
+
+
+def group_state(groups, g, selected):
+    keys = [f"{g}/{s}" for s in dict(groups)[g]]
+    n = sum(k in selected for k in keys)
+    return n, len(keys)
+
+
+def mcp_panel(groups, selected, strict, heading, prelaunch=False):
+    """Full-screen checkbox list of groups and servers. Must run inside the
+    alternate screen with raw input. Returns (selected, strict), or None
+    when the user backs out with Esc."""
+    selected = set(selected)
+    expanded = {g for g, _ in groups if 0 < group_state(groups, g, selected)[0] < group_state(groups, g, selected)[1]}
+    down = set()
+    for g, servers in groups:
+        for s, cfg in servers.items():
+            lp = local_port(cfg)
+            if lp and not port_open(*lp):
+                down.add(f"{g}/{s}")
+    cursor, top = 0, 0
+    while True:
+        rows = mcp_rows(groups, expanded)
+        cols, lines = shutil.get_terminal_size((100, 30))
+        height = max(3, lines - 5)
+        cursor = min(max(0, cursor), len(rows) - 1)
+        if cursor < top:
+            top = cursor
+        elif cursor >= top + height:
+            top = cursor - height + 1
+
+        out = [CSI + "H", CSI + "2K", BOLD + "MCP servers" + RESET + "  ",
+               clip(heading, max(0, cols - 14)), "\r\n"]
+        for r in range(height):
+            i = top + r
+            out.append(CSI + "2K")
+            if i < len(rows):
+                kind, g, s = rows[i]
+                if kind == "group":
+                    n, total = group_state(groups, g, selected)
+                    box = "[x]" if n == total else "[ ]" if n == 0 else "[~]"
+                    arrow = "v" if g in expanded else ">"
+                    main, detail = f"{arrow} {box} {g}", f"{n}/{total}"
+                else:
+                    key = f"{g}/{s}"
+                    box = "[x]" if key in selected else "[ ]"
+                    kname, where = server_kind(server_config(groups, key))
+                    note = ""
+                    if key in down:
+                        note = "  not running" + (", prelaunch starts it" if prelaunch else "")
+                    main, detail = f"    {box} {s}", f"{kname} {where}{note}"
+                text = clip(main + "  " + detail, cols)
+                if i == cursor:
+                    out.append(INV + pad(text, cols) + RESET)
+                elif len(text) > len(main):
+                    out.append(text[:len(main)] + DIM + text[len(main):] + RESET)
+                else:
+                    out.append(text)
+            out.append("\r\n")
+        n_sel = len(selected)
+        out.append(CSI + "2K")
+        mode = ("strict: only these servers, no plugin servers or claude.ai connectors"
+                if strict else "plus plugin servers and claude.ai connectors")
+        out.append(BOLD + clip(f"· {n_sel} server{'' if n_sel == 1 else 's'} selected, {mode}", cols) + RESET + "\r\n")
+        out.append(CSI + "2K")
+        out.append(DIM + clip("  Space toggle  Right/Left expand  a all  0 none  d default  s strict  Enter launch  Esc back", cols) + RESET)
+        out.append(CSI + "0J")
+        _write("".join(out))
+        sys.stdout.flush()
+
+        key = read_key()
+        kind, g, s = rows[cursor]
+        if key in (K_ESC, K_CTRLC):
+            return None
+        if key == K_ENTER:
+            return selected, strict
+        if key == K_UP:
+            cursor -= 1
+        elif key == K_DOWN:
+            cursor += 1
+        elif key == K_PGUP:
+            cursor -= height
+        elif key == K_PGDN:
+            cursor += height
+        elif key == K_HOME:
+            cursor = 0
+        elif key == K_END:
+            cursor = len(rows) - 1
+        elif key == K_RIGHT:
+            if kind == "group":
+                expanded.add(g)
+        elif key == K_LEFT:
+            if g in expanded:
+                expanded.discard(g)
+                cursor = rows.index(("group", g, None))
+        elif key == " ":
+            if kind == "group":
+                keys = {f"{g}/{x}" for x in dict(groups)[g]}
+                if keys <= selected:
+                    selected -= keys
+                else:
+                    selected |= keys
+            else:
+                selected ^= {f"{g}/{s}"}
+        elif key == "a":
+            selected = set(all_keys(groups))
+        elif key == "0":
+            selected = set()
+        elif key == "d":
+            selected, strict = default_selection(groups), False
+        elif key == "s":
+            strict = not strict
+
+
+def run_fullscreen(fn, *a, **kw):
+    """Run a full-screen function outside the session list (alternate
+    screen, hidden cursor, raw input), restoring the terminal afterwards."""
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise RuntimeError("interactive picker needs a TTY")
+    enable_vt_windows()
+    _write(CSI + "?1049h" + CSI + "?25l")
+    try:
+        with _RawInput():
+            return fn(*a, **kw)
+    finally:
+        _write(CSI + "?25h" + CSI + "?1049l")
+        sys.stdout.flush()
+
+
 def interactive_select(metas, initial_query="", sort_mode="recent",
-                       trash_mode=False, marks=None, max_pins=3):
-    """Return the chosen meta dict, or None if cancelled."""
+                       trash_mode=False, marks=None, max_pins=3, on_pick=None):
+    """Return the chosen meta dict, or None if cancelled.
+
+    With ``on_pick``, choosing a session calls ``on_pick(action, meta)``
+    inside the full-screen view instead, where action is "resume" (Enter),
+    "quick" (. then r) or "new" (. then n). A None result returns to the
+    list with its state kept; anything else is returned."""
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise RuntimeError("interactive picker needs a TTY (use --list / --json)")
     enable_vt_windows()
@@ -1089,13 +1424,19 @@ def interactive_select(metas, initial_query="", sort_mode="recent",
 
                 render(display_rows, sel, cursor, top, query,
                        SORT_MODES[sort_idx], height, cols, marks,
-                       show_markers, action_mode, notice, trash_mode)
+                       show_markers, action_mode, notice, trash_mode,
+                       launch_keys=on_pick is not None)
                 notice = None  # cleared after one rendered frame
 
                 key = read_key()
 
                 if action_mode:
                     action_mode = False
+                    if view and on_pick is not None and key in ("r", "n"):
+                        res = on_pick("quick" if key == "r" else "new", view[cursor])
+                        if res is not None:
+                            return res
+                        continue
                     if view and key in ("p", "b"):
                         keep = view[cursor]
                         sid = keep["sessionId"]
@@ -1118,7 +1459,11 @@ def interactive_select(metas, initial_query="", sort_mode="recent",
                     return None
                 if key == K_ENTER:
                     if view:
-                        return view[cursor]
+                        if on_pick is None:
+                            return view[cursor]
+                        res = on_pick("resume", view[cursor])
+                        if res is not None:
+                            return res
                     continue
                 if key == ".":
                     # Leader for the pin/save action mode. Consume it in both
@@ -1182,52 +1527,141 @@ def interactive_select(metas, initial_query="", sort_mode="recent",
 # Launch
 # --------------------------------------------------------------------------- #
 def launcher_command(environ=None):
-    """The command that starts Claude Code, before ``--resume <id>``.
+    """The command that starts Claude Code, before its arguments.
 
     ``claude`` on PATH by default. ``CCPICK_LAUNCHER`` replaces it with a
-    wrapper, for example one that adds MCP server groups:
-    ``pwsh -NoProfile -File "C:\\Users\\me\\.claude\\mcp\\bin\\cc.ps1"``.
-    Split like a shell command line; quotes group a path with spaces.
+    wrapper. Split like a shell command line; quotes group a path with spaces.
     """
     environ = os.environ if environ is None else environ
     raw = (environ.get("CCPICK_LAUNCHER") or "").strip()
     if not raw:
         return [shutil.which("claude") or "claude"]
+    return split_command(raw)
+
+
+def split_command(raw):
     parts = shlex.split(raw, posix=(os.name != "nt"))
     return [p[1:-1] if len(p) > 1 and p[0] == p[-1] == '"' else p for p in parts]
 
 
-def resume(meta, no_launch=False):
-    cwd = meta["cwd"]
-    sid = meta["sessionId"]
-    exe = launcher_command()
+def quote_command(cmd):
+    return subprocess.list2cmdline(cmd) if os.name == "nt" else shlex.join(cmd)
+
+
+def mcp_summary(groups, selected, strict):
+    parts = []
+    for g, servers in groups:
+        keys = [f"{g}/{s}" for s in servers]
+        on = [k for k in keys if k in selected]
+        if on and len(on) == len(keys):
+            parts.append(g)
+        else:
+            parts += on
+    text = ", ".join(parts) if parts else "none"
+    return text + (" (strict)" if strict else "")
+
+
+def purge_launch_files(max_age_s=86400):
+    try:
+        names = os.listdir(MCP_LAUNCH_DIR)
+    except OSError:
+        return
+    cutoff = time.time() - max_age_s
+    for n in names:
+        path = os.path.join(MCP_LAUNCH_DIR, n)
+        try:
+            if n.startswith("launch-") and os.path.getmtime(path) < cutoff:
+                os.remove(path)
+        except OSError:
+            pass
+
+
+def write_launch_config(config):
+    os.makedirs(MCP_LAUNCH_DIR, exist_ok=True)
+    path = os.path.join(MCP_LAUNCH_DIR, f"launch-{os.getpid()}-{int(time.time() * 1000)}.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(config, f, indent=1)
+    return path
+
+
+def launch_env(groups, selected, environ=None):
+    """The child's environment: ours, plus CCPICK_SECRETS when servers are
+    selected. Runs CCPICK_PRELAUNCH first when a selected server is an HTTP
+    server on this machine, so a wrapper can start shared servers."""
+    environ = dict(os.environ if environ is None else environ)
+    if not selected:
+        return environ
+    secrets = (environ.get("CCPICK_SECRETS") or "").strip()
+    if secrets:
+        try:
+            environ.update(load_env_file(os.path.expanduser(secrets)))
+        except OSError as e:
+            sys.stderr.write(f"warning: could not read CCPICK_SECRETS: {e}\n")
+    pre = (environ.get("CCPICK_PRELAUNCH") or "").strip()
+    if pre and any(local_port(server_config(groups, k)) for k in selected):
+        try:
+            subprocess.run(split_command(pre), env=environ, check=False)
+        except OSError as e:
+            sys.stderr.write(f"warning: CCPICK_PRELAUNCH failed: {e}\n")
+    return environ
+
+
+def launch(cwd, sid=None, groups=None, mcp=None, extra=(), no_launch=False):
+    """Start Claude Code in ``cwd``: resume ``sid`` or, without one, start a
+    new session. ``mcp`` is (selected keys, strict) or None for no MCP
+    arguments. ``extra`` goes to Claude Code unchanged."""
     missing = not cwd or not os.path.isdir(cwd)
+    args = ["--resume", sid] if sid else []
+    env = None
+    config_path = None
+    if mcp is not None and groups is not None:
+        selected, strict = mcp
+        purge_launch_files()
+        if selected:
+            config_path = write_launch_config(build_mcp_config(groups, selected))
+            args += ["--mcp-config", config_path]
+        if strict:
+            args.append("--strict-mcp-config")
+    args += list(extra)
 
     if no_launch:
-        # Emit copy-pasteable commands (PowerShell-friendly on Windows).
+        # Emit copy-pasteable commands. The MCP config file is kept for them.
         print(f'cd "{cwd}"')
-        print(f"claude --resume {sid}")
+        print(quote_command(["claude"] + args))
         if missing:
             sys.stderr.write(f"warning: recorded directory does not exist: {cwd}\n")
             return 1
         return 0
 
-    if missing:
-        sys.stderr.write(
-            f"warning: recorded directory does not exist:\n  {cwd}\n"
-            f"resume manually with:  claude --resume {sid}\n"
-        )
-        return 1
-
-    sys.stderr.write(f"resuming {sid}\n  in {cwd}\n")
     try:
-        return subprocess.run(exe + ["--resume", sid], cwd=cwd).returncode
-    except FileNotFoundError:
-        sys.stderr.write(
-            "error: could not find the 'claude' executable on PATH.\n"
-            f'cd "{cwd}" && claude --resume {sid}\n'
-        )
-        return 1
+        if missing:
+            sys.stderr.write(
+                f"warning: recorded directory does not exist:\n  {cwd}\n"
+                f"start manually with:  {quote_command(['claude'] + args)}\n"
+            )
+            return 1
+        if mcp is not None and groups is not None:
+            env = launch_env(groups, mcp[0])
+            sys.stderr.write(f"MCP servers: {mcp_summary(groups, *mcp)}\n")
+        sys.stderr.write((f"resuming {sid}\n" if sid else "new session\n") + f"  in {cwd}\n")
+        try:
+            return subprocess.run(launcher_command() + args, cwd=cwd, env=env).returncode
+        except FileNotFoundError:
+            sys.stderr.write(
+                "error: could not find the 'claude' executable on PATH.\n"
+                f'cd "{cwd}" && {quote_command(["claude"] + args)}\n'
+            )
+            return 1
+    finally:
+        if config_path and not no_launch:
+            try:
+                os.remove(config_path)
+            except OSError:
+                pass
+
+
+def resume(meta, no_launch=False):
+    return launch(meta["cwd"], meta["sessionId"], no_launch=no_launch)
 
 
 def restore(meta):
@@ -1259,11 +1693,118 @@ def build_parser():
     p.add_argument("--trash", action="store_true", help="browse trash instead of live sessions (Enter restores, Delete permanently removes)")
     p.add_argument("--purge-after", type=int, default=30, metavar="N", help="trash retention in days before auto-purge (default: 30)")
     p.add_argument("--max-pins", type=int, default=3, metavar="N", help="maximum pinned sessions (default: 3)")
+    p.epilog = (
+        "ccpick --new [GROUP|GROUP/SERVER|SERVER ...] [--only] [--pick] [--list-mcp] "
+        "[--no-launch] [claude arguments]: start a new session in the current folder "
+        "instead (see README)."
+    )
     return p
+
+
+NEW_FLAGS = {
+    "--only": "only", "-Only": "only",
+    "--pick": "pick", "-Pick": "pick",
+    "--list-mcp": "list", "-List": "list",
+    "--no-launch": "no_launch",
+}
+
+
+def split_new_args(tokens):
+    """Parse ``--new`` mode tokens into (flags, words). Flags are ccpick's
+    own; words are server selections or Claude Code arguments, decided
+    later against the groups. Everything after ``--`` is a word."""
+    flags, words, i = set(), [], 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t == "--":
+            words += tokens[i + 1:]
+            break
+        if t == "--new":
+            pass
+        elif t in NEW_FLAGS:
+            flags.add(NEW_FLAGS[t])
+        else:
+            words.append(t)
+        i += 1
+    return flags, words
+
+
+def run_new(tokens):
+    """``ccpick --new ...``: start a new session in the current folder."""
+    flags, words = split_new_args(tokens)
+    cwd = os.getcwd()
+    directory = mcp_dir()
+    if directory is None:
+        if flags & {"only", "pick", "list"}:
+            sys.stderr.write("error: --only, --pick and --list-mcp need CCPICK_MCP_DIR\n")
+            return 2
+        return launch(cwd, extra=words, no_launch="no_launch" in flags)
+    groups = load_groups(directory)
+    if "list" in flags:
+        for g, servers in groups:
+            print(f"{g:<12} {', '.join(servers)}")
+        return 0
+    chosen, rest = resolve_tokens(groups, words)
+    strict = "only" in flags
+    if strict and not chosen:
+        sys.stderr.write("error: --only needs at least one group or server: "
+                         + ", ".join(g for g, _ in groups) + "\n")
+        return 2
+    selected = set(chosen) | (set() if strict else default_selection(groups))
+    if "pick" in flags:
+        state = load_mcp_state()
+        if not chosen and not strict:
+            selected, strict = remembered_selection(state, groups, cwd)
+        try:
+            res = run_fullscreen(mcp_panel, groups, selected, strict,
+                                 f"new session in {cwd}",
+                                 prelaunch=bool(os.environ.get("CCPICK_PRELAUNCH")))
+        except RuntimeError as e:
+            sys.stderr.write(str(e) + "\n")
+            return 2
+        if res is None:
+            sys.stderr.write("cancelled\n")
+            return 130
+        selected, strict = res
+        remember_selection(state, cwd, selected, strict)
+        save_mcp_state(state)
+    return launch(cwd, None, groups, (selected, strict), rest,
+                  no_launch="no_launch" in flags)
+
+
+def make_on_pick(groups, state):
+    """The session list's launch callback. Without MCP groups it only
+    records the action; with them it asks for servers (or reuses the
+    folder's last choice for the quick action)."""
+    prelaunch = bool(os.environ.get("CCPICK_PRELAUNCH"))
+
+    def on_pick(action, meta):
+        plan = {"action": "new" if action == "new" else "resume", "meta": meta, "mcp": None}
+        if not groups:
+            return plan
+        cwd = meta["cwd"]
+        selected, strict = remembered_selection(state, groups, cwd)
+        if action != "quick":
+            heading = (f"new session in {cwd}" if action == "new"
+                       else f'resume "{meta["title"]}"  in {cwd}')
+            res = mcp_panel(groups, selected, strict, heading, prelaunch=prelaunch)
+            if res is None:
+                return None
+            selected, strict = res
+            remember_selection(state, cwd, selected, strict)
+            save_mcp_state(state)
+        plan["mcp"] = (selected, strict)
+        return plan
+
+    return on_pick
 
 
 def main(argv=None):
     reconfigure_streams()
+    argv = sys.argv[1:] if argv is None else list(argv)
+    head = argv[:argv.index("--")] if "--" in argv else argv
+    if "--new" in head:
+        return run_new(argv)
     args = build_parser().parse_args(argv)
 
     purged = purge_expired_trash(args.purge_after)
@@ -1313,10 +1854,16 @@ def main(argv=None):
         sys.stderr.write("no sessions match the filter\n")
         return 1
 
+    groups = None
+    on_pick = None
+    if not args.trash:
+        directory = mcp_dir()
+        groups = load_groups(directory) if directory else None
+        on_pick = make_on_pick(groups, load_mcp_state() if groups else None)
     try:
         chosen = interactive_select(
             metas, initial_query=query, sort_mode=args.sort, trash_mode=args.trash,
-            marks=marks, max_pins=args.max_pins,
+            marks=marks, max_pins=args.max_pins, on_pick=on_pick,
         )
     except RuntimeError as e:
         sys.stderr.write(str(e) + "\n")
@@ -1326,7 +1873,9 @@ def main(argv=None):
         return 130
     if args.trash:
         return restore(chosen)
-    return resume(chosen, no_launch=args.no_launch)
+    meta = chosen["meta"]
+    sid = meta["sessionId"] if chosen["action"] == "resume" else None
+    return launch(meta["cwd"], sid, groups, chosen["mcp"], no_launch=args.no_launch)
 
 
 if __name__ == "__main__":
