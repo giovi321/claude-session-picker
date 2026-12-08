@@ -9,6 +9,12 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ccpick
 
+try:
+    import yaml  # noqa: F401
+    HAVE_YAML = True
+except ImportError:
+    HAVE_YAML = False
+
 
 class FuzzyScoreTests(unittest.TestCase):
     def test_exact_prefix_match(self):
@@ -648,6 +654,116 @@ class LaunchTests(unittest.TestCase):
         self.assertEqual(cmd[-2:], ["--resume", "sid"])
         self.assertNotIn("--mcp-config", cmd)
         self.assertIsNone(kw["env"])
+
+
+YAML_SAMPLE = """\
+# comment lines are fine
+default: [work]
+secrets: ~/s.env
+prelaunch: start-shared --quiet
+groups:
+  work:
+    gh:
+      type: http
+      url: https://example.invalid/mcp
+      headers:
+        Authorization: "Bearer ${GH_TOKEN}"
+  core:
+    web: {type: http, url: "http://127.0.0.1:1/mcp"}
+  empty:
+off:
+  hidden: {command: x}
+"""
+
+
+@unittest.skipUnless(HAVE_YAML, "PyYAML not installed")
+class YamlConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, "ccpick.yaml")
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write(YAML_SAMPLE)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_groups_in_file_order_off_and_empty_skipped(self):
+        cfg = ccpick.load_yaml_config(self.path, {})
+        self.assertEqual([g for g, _ in cfg.groups], ["work", "core"])
+        self.assertEqual(cfg.groups[0][1]["gh"]["headers"]["Authorization"], "Bearer ${GH_TOKEN}")
+
+    def test_settings(self):
+        cfg = ccpick.load_yaml_config(self.path, {})
+        self.assertEqual(cfg.default, ["work"])
+        self.assertEqual(cfg.secrets, os.path.expanduser("~/s.env"))
+        self.assertEqual(cfg.prelaunch, "start-shared --quiet")
+        self.assertEqual(ccpick.default_selection(cfg.groups, default=cfg.default), {"work/gh"})
+
+    def test_env_overrides_file(self):
+        cfg = ccpick.load_yaml_config(self.path, {"CCPICK_MCP_DEFAULT": "core,work",
+                                                  "CCPICK_PRELAUNCH": "other"})
+        self.assertEqual(cfg.default, ["core", "work"])
+        self.assertEqual(cfg.prelaunch, "other")
+
+    def test_config_wins_over_dir(self):
+        _write_groups(self.tmp.name)
+        cfg = ccpick.mcp_config({"CCPICK_CONFIG": self.path, "CCPICK_MCP_DIR": self.tmp.name})
+        self.assertEqual(cfg.source, self.path)
+        cfg = ccpick.mcp_config({"CCPICK_MCP_DIR": self.tmp.name})
+        self.assertEqual([g for g, _ in cfg.groups], ["core", "home"])
+        self.assertIsNone(ccpick.mcp_config({}))
+
+    def test_bad_files_raise_config_error(self):
+        cases = ["groups: [a, b]\n", "groups:\n  core: [x]\n", "groups:\n  core:\n    x: 3\n",
+                 "- just\n- a list\n", "groups: {core: {x: {a: 1}}\n"]
+        for text in cases:
+            with open(self.path, "w", encoding="utf-8") as f:
+                f.write(text)
+            with self.assertRaises(ccpick.ConfigError, msg=text):
+                ccpick.load_yaml_config(self.path, {})
+
+    def test_missing_file_is_config_error(self):
+        with self.assertRaises(ccpick.ConfigError):
+            ccpick.load_yaml_config(os.path.join(self.tmp.name, "nope.yaml"), {})
+
+
+class YamlMissingTests(unittest.TestCase):
+    def test_without_pyyaml_explains(self):
+        saved = sys.modules.get("yaml")
+        sys.modules["yaml"] = None  # import yaml now raises ImportError
+        try:
+            with self.assertRaises(ccpick.ConfigError) as cm:
+                ccpick.load_yaml_config("x.yaml", {})
+            self.assertIn("PyYAML", str(cm.exception))
+        finally:
+            if saved is None:
+                del sys.modules["yaml"]
+            else:
+                sys.modules["yaml"] = saved
+
+
+class ConfigLaunchTests(unittest.TestCase):
+    def test_launch_uses_config_secrets_and_prelaunch(self):
+        with tempfile.TemporaryDirectory() as d:
+            secrets = os.path.join(d, "s.env")
+            with open(secrets, "w") as f:
+                f.write("TOK=1\n")
+            groups = [("core", {"web": {"type": "http", "url": "http://127.0.0.1:1/mcp"}})]
+            cfg = ccpick.McpConfig(groups, ["core"], secrets, "pre-cmd -q", "test")
+            calls = []
+
+            class R:
+                returncode = 0
+
+            saved = (ccpick.subprocess.run, ccpick.MCP_LAUNCH_DIR)
+            ccpick.subprocess.run = lambda cmd, **kw: calls.append((cmd, kw)) or R()
+            ccpick.MCP_LAUNCH_DIR = os.path.join(d, "launch")
+            try:
+                ccpick.launch(d, None, groups, ({"core/web"}, False), config=cfg)
+            finally:
+                ccpick.subprocess.run, ccpick.MCP_LAUNCH_DIR = saved
+            self.assertEqual(calls[0][0], ["pre-cmd", "-q"])
+            self.assertEqual(calls[1][1]["env"]["TOK"], "1")
 
 if __name__ == "__main__":
     unittest.main()

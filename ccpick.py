@@ -1037,11 +1037,116 @@ def confirm_prompt(message, cols):
 # --------------------------------------------------------------------------- #
 # MCP server selection
 # --------------------------------------------------------------------------- #
-# Optional. When CCPICK_MCP_DIR names a folder of MCP config files (one JSON
-# file per group, each holding {"mcpServers": {...}}), ccpick lets you choose
-# which groups or single servers a session starts with. Files whose name
-# starts with "_" are never offered. Nothing here runs when the variable is
-# unset, and ccpick then behaves as a plain resume picker.
+# Optional. ccpick lets you choose which groups or single servers a session
+# starts with when one of these is set:
+#   CCPICK_CONFIG   a YAML file with the groups and the launch settings
+#                   (needs PyYAML)
+#   CCPICK_MCP_DIR  a folder of JSON files, one per group, each holding
+#                   {"mcpServers": {...}}; files starting with "_" are skipped
+# CCPICK_CONFIG wins when both are set. With neither, ccpick behaves as a
+# plain resume picker.
+
+
+class ConfigError(Exception):
+    pass
+
+
+class McpConfig:
+    """The groups to offer and the settings used at launch."""
+
+    def __init__(self, groups, default=None, secrets=None, prelaunch=None, source=""):
+        self.groups = groups
+        self.default = list(default) if default is not None else ["core"]
+        self.secrets = secrets or None
+        self.prelaunch = prelaunch or None
+        self.source = source
+
+
+def _split_list(value):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return [x.strip() for x in value.split(",") if x.strip()]
+    if isinstance(value, (list, tuple)):
+        return [str(x).strip() for x in value if str(x).strip()]
+    raise ConfigError("default must be a list of group names")
+
+
+def _env_value(environ, key):
+    raw = environ.get(key)
+    return raw.strip() if raw is not None and raw.strip() else None
+
+
+def load_yaml_config(path, environ=None):
+    """Read a YAML config:
+
+        default: [core]
+        secrets: ~/.claude/mcp/secrets.env
+        prelaunch: some-command --quiet
+        groups:
+          core:
+            github: {type: http, url: ...}
+        off:                # ignored: a place to keep servers switched off
+          ...
+
+    Groups keep the order of the file. CCPICK_MCP_DEFAULT, CCPICK_SECRETS
+    and CCPICK_PRELAUNCH, when set, override the file."""
+    environ = os.environ if environ is None else environ
+    try:
+        import yaml
+    except ImportError:
+        raise ConfigError(f"{path} is a YAML file, which needs PyYAML: python -m pip install pyyaml")
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
+    except OSError as e:
+        raise ConfigError(f"cannot read {path}: {e}")
+    except yaml.YAMLError as e:
+        raise ConfigError(f"{path} is not valid YAML: {e}")
+    if not isinstance(data, dict):
+        raise ConfigError(f"{path}: the top level must be a mapping")
+    raw_groups = data.get("groups") or {}
+    if not isinstance(raw_groups, dict):
+        raise ConfigError(f"{path}: groups must map group names to servers")
+    groups, seen = [], {}
+    for g, servers in raw_groups.items():
+        if not servers:
+            continue
+        if not isinstance(servers, dict):
+            raise ConfigError(f"{path}: group {g} must map server names to their settings")
+        for name, cfg in servers.items():
+            if not isinstance(cfg, dict):
+                raise ConfigError(f"{path}: {g}/{name} must be a mapping of settings")
+            if name in seen:
+                sys.stderr.write(f"warning: server {name} is in both {seen[name]} and {g}; "
+                                 "a session with both uses the later one\n")
+            seen[name] = g
+        groups.append((str(g), {str(k): v for k, v in servers.items()}))
+    default = _split_list(_env_value(environ, "CCPICK_MCP_DEFAULT")) or _split_list(data.get("default"))
+    secrets = _env_value(environ, "CCPICK_SECRETS") or data.get("secrets")
+    prelaunch = _env_value(environ, "CCPICK_PRELAUNCH") or data.get("prelaunch")
+    if secrets is not None and not isinstance(secrets, str):
+        raise ConfigError(f"{path}: secrets must be a file path")
+    if prelaunch is not None and not isinstance(prelaunch, str):
+        raise ConfigError(f"{path}: prelaunch must be a command line")
+    return McpConfig(groups, default if default is not None else ["core"],
+                     os.path.expanduser(secrets) if secrets else None, prelaunch, path)
+
+
+def mcp_config(environ=None):
+    """The MCP configuration in use, or None when MCP selection is off.
+    Raises ConfigError for a configured but unusable file."""
+    environ = os.environ if environ is None else environ
+    path = _env_value(environ, "CCPICK_CONFIG")
+    if path:
+        return load_yaml_config(os.path.expanduser(path), environ)
+    directory = mcp_dir(environ)
+    if directory is None:
+        return None
+    first = default_groups(environ)
+    return McpConfig(load_groups(directory, first), first,
+                     _env_value(environ, "CCPICK_SECRETS"),
+                     _env_value(environ, "CCPICK_PRELAUNCH"), directory)
 
 
 def mcp_dir(environ=None):
@@ -1062,7 +1167,7 @@ def default_groups(environ=None):
     return [g.strip() for g in raw.split(",") if g.strip()]
 
 
-def load_groups(directory):
+def load_groups(directory, first=None):
     """Return [(group, {server: config})], the default groups first, then
     the rest by name. Unreadable or empty files are skipped with a warning."""
     groups = []
@@ -1078,7 +1183,7 @@ def load_groups(directory):
             continue
         if servers:
             groups.append((name, dict(servers)))
-    first = default_groups()
+    first = default_groups() if first is None else first
     groups.sort(key=lambda g: (first.index(g[0]) if g[0] in first else len(first), g[0]))
     return groups
 
@@ -1087,8 +1192,8 @@ def all_keys(groups):
     return [f"{g}/{s}" for g, servers in groups for s in servers]
 
 
-def default_selection(groups, environ=None):
-    wanted = set(default_groups(environ))
+def default_selection(groups, environ=None, default=None):
+    wanted = set(default_groups(environ) if default is None else default)
     return {f"{g}/{s}" for g, servers in groups if g in wanted for s in servers}
 
 
@@ -1191,12 +1296,12 @@ def save_mcp_state(state, path=None):
         sys.stderr.write(f"warning: could not save MCP selection: {e}\n")
 
 
-def remembered_selection(state, groups, cwd):
+def remembered_selection(state, groups, cwd, default=None):
     """(selected keys, strict) saved for this folder, else the defaults.
     Keys whose server no longer exists are dropped."""
     entry = state["folders"].get(state_key(cwd))
     if not entry:
-        return default_selection(groups), False
+        return default_selection(groups, default=default), False
     valid = set(all_keys(groups))
     return {k for k in entry.get("servers", []) if k in valid}, bool(entry.get("strict"))
 
@@ -1233,7 +1338,7 @@ def group_state(groups, g, selected):
     return n, len(keys)
 
 
-def mcp_panel(groups, selected, strict, heading, prelaunch=False):
+def mcp_panel(groups, selected, strict, heading, prelaunch=False, default=None):
     """Full-screen checkbox list of groups and servers. Must run inside the
     alternate screen with raw input. Returns (selected, strict), or None
     when the user backs out with Esc."""
@@ -1334,7 +1439,7 @@ def mcp_panel(groups, selected, strict, heading, prelaunch=False):
         elif key == "0":
             selected = set()
         elif key == "d":
-            selected, strict = default_selection(groups), False
+            selected, strict = default_selection(groups, default=default), False
         elif key == "s":
             strict = not strict
 
@@ -1584,29 +1689,32 @@ def write_launch_config(config):
     return path
 
 
-def launch_env(groups, selected, environ=None):
-    """The child's environment: ours, plus CCPICK_SECRETS when servers are
-    selected. Runs CCPICK_PRELAUNCH first when a selected server is an HTTP
-    server on this machine, so a wrapper can start shared servers."""
+def launch_env(groups, selected, environ=None, secrets=None, prelaunch=None):
+    """The child's environment: ours, plus the secrets file when servers are
+    selected. Runs the prelaunch command first when a selected server is an
+    HTTP server on this machine, so a wrapper can start shared servers.
+    ``secrets`` and ``prelaunch`` default to CCPICK_SECRETS and
+    CCPICK_PRELAUNCH."""
     environ = dict(os.environ if environ is None else environ)
     if not selected:
         return environ
-    secrets = (environ.get("CCPICK_SECRETS") or "").strip()
+    secrets = secrets or _env_value(environ, "CCPICK_SECRETS")
     if secrets:
         try:
             environ.update(load_env_file(os.path.expanduser(secrets)))
         except OSError as e:
-            sys.stderr.write(f"warning: could not read CCPICK_SECRETS: {e}\n")
-    pre = (environ.get("CCPICK_PRELAUNCH") or "").strip()
+            sys.stderr.write(f"warning: could not read the secrets file: {e}\n")
+    pre = prelaunch or _env_value(environ, "CCPICK_PRELAUNCH")
     if pre and any(local_port(server_config(groups, k)) for k in selected):
+        cmd = [os.path.expanduser(x) if x.startswith("~") else x for x in split_command(pre)]
         try:
-            subprocess.run(split_command(pre), env=environ, check=False)
+            subprocess.run(cmd, env=environ, check=False)
         except OSError as e:
-            sys.stderr.write(f"warning: CCPICK_PRELAUNCH failed: {e}\n")
+            sys.stderr.write(f"warning: the prelaunch command failed: {e}\n")
     return environ
 
 
-def launch(cwd, sid=None, groups=None, mcp=None, extra=(), no_launch=False):
+def launch(cwd, sid=None, groups=None, mcp=None, extra=(), no_launch=False, config=None):
     """Start Claude Code in ``cwd``: resume ``sid`` or, without one, start a
     new session. ``mcp`` is (selected keys, strict) or None for no MCP
     arguments. ``extra`` goes to Claude Code unchanged."""
@@ -1641,7 +1749,9 @@ def launch(cwd, sid=None, groups=None, mcp=None, extra=(), no_launch=False):
             )
             return 1
         if mcp is not None and groups is not None:
-            env = launch_env(groups, mcp[0])
+            env = launch_env(groups, mcp[0],
+                             secrets=config.secrets if config else None,
+                             prelaunch=config.prelaunch if config else None)
             sys.stderr.write(f"MCP servers: {mcp_summary(groups, *mcp)}\n")
         sys.stderr.write((f"resuming {sid}\n" if sid else "new session\n") + f"  in {cwd}\n")
         try:
@@ -1733,14 +1843,19 @@ def run_new(tokens):
     """``ccpick --new ...``: start a new session in the current folder."""
     flags, words = split_new_args(tokens)
     cwd = os.getcwd()
-    directory = mcp_dir()
-    if directory is None:
+    try:
+        cfg = mcp_config()
+    except ConfigError as e:
+        sys.stderr.write(f"error: {e}\n")
+        return 2
+    if cfg is None:
         if flags & {"only", "pick", "list"}:
-            sys.stderr.write("error: --only, --pick and --list-mcp need CCPICK_MCP_DIR\n")
+            sys.stderr.write("error: --only, --pick and --list-mcp need CCPICK_CONFIG or CCPICK_MCP_DIR\n")
             return 2
         return launch(cwd, extra=words, no_launch="no_launch" in flags)
-    groups = load_groups(directory)
+    groups = cfg.groups
     if "list" in flags:
+        print(f"# {cfg.source}  (default: {', '.join(cfg.default) or 'none'})")
         for g, servers in groups:
             print(f"{g:<12} {', '.join(servers)}")
         return 0
@@ -1750,15 +1865,15 @@ def run_new(tokens):
         sys.stderr.write("error: --only needs at least one group or server: "
                          + ", ".join(g for g, _ in groups) + "\n")
         return 2
-    selected = set(chosen) | (set() if strict else default_selection(groups))
+    selected = set(chosen) | (set() if strict else default_selection(groups, default=cfg.default))
     if "pick" in flags:
         state = load_mcp_state()
         if not chosen and not strict:
-            selected, strict = remembered_selection(state, groups, cwd)
+            selected, strict = remembered_selection(state, groups, cwd, cfg.default)
         try:
             res = run_fullscreen(mcp_panel, groups, selected, strict,
                                  f"new session in {cwd}",
-                                 prelaunch=bool(os.environ.get("CCPICK_PRELAUNCH")))
+                                 prelaunch=bool(cfg.prelaunch), default=cfg.default)
         except RuntimeError as e:
             sys.stderr.write(str(e) + "\n")
             return 2
@@ -1769,25 +1884,28 @@ def run_new(tokens):
         remember_selection(state, cwd, selected, strict)
         save_mcp_state(state)
     return launch(cwd, None, groups, (selected, strict), rest,
-                  no_launch="no_launch" in flags)
+                  no_launch="no_launch" in flags, config=cfg)
 
 
-def make_on_pick(groups, state):
+def make_on_pick(cfg, state):
     """The session list's launch callback. Without MCP groups it only
     records the action; with them it asks for servers (or reuses the
     folder's last choice for the quick action)."""
-    prelaunch = bool(os.environ.get("CCPICK_PRELAUNCH"))
+    groups = cfg.groups if cfg else None
+    default = cfg.default if cfg else None
+    prelaunch = bool(cfg and cfg.prelaunch)
 
     def on_pick(action, meta):
         plan = {"action": "new" if action == "new" else "resume", "meta": meta, "mcp": None}
         if not groups:
             return plan
         cwd = meta["cwd"]
-        selected, strict = remembered_selection(state, groups, cwd)
+        selected, strict = remembered_selection(state, groups, cwd, default)
         if action != "quick":
             heading = (f"new session in {cwd}" if action == "new"
                        else f'resume "{meta["title"]}"  in {cwd}')
-            res = mcp_panel(groups, selected, strict, heading, prelaunch=prelaunch)
+            res = mcp_panel(groups, selected, strict, heading, prelaunch=prelaunch,
+                            default=default)
             if res is None:
                 return None
             selected, strict = res
@@ -1854,12 +1972,15 @@ def main(argv=None):
         sys.stderr.write("no sessions match the filter\n")
         return 1
 
-    groups = None
+    cfg = None
     on_pick = None
     if not args.trash:
-        directory = mcp_dir()
-        groups = load_groups(directory) if directory else None
-        on_pick = make_on_pick(groups, load_mcp_state() if groups else None)
+        try:
+            cfg = mcp_config()
+        except ConfigError as e:
+            sys.stderr.write(f"error: {e}\n")
+            return 2
+        on_pick = make_on_pick(cfg, load_mcp_state() if cfg and cfg.groups else None)
     try:
         chosen = interactive_select(
             metas, initial_query=query, sort_mode=args.sort, trash_mode=args.trash,
@@ -1875,7 +1996,8 @@ def main(argv=None):
         return restore(chosen)
     meta = chosen["meta"]
     sid = meta["sessionId"] if chosen["action"] == "resume" else None
-    return launch(meta["cwd"], sid, groups, chosen["mcp"], no_launch=args.no_launch)
+    return launch(meta["cwd"], sid, cfg.groups if cfg else None, chosen["mcp"],
+                  no_launch=args.no_launch, config=cfg)
 
 
 if __name__ == "__main__":

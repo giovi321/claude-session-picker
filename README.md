@@ -50,7 +50,7 @@ session interactively, then resumes it in its original directory.
 - Shows title (custom name, then AI title, then first prompt), relative time, project and branch
 - Footer preview of the selected session's directory and first prompt
 - On select: launches `claude --resume <id>` in the session's original directory. Set `CCPICK_LAUNCHER` to start a wrapper instead of `claude`; it is split like a command line and the arguments are appended
-- Optional MCP server picker: choose which MCP server groups, or single servers, a session starts with, and start new sessions with `ccpick --new` (see [MCP server selection](#mcp-server-selection))
+- Optional MCP server picker: choose which MCP server groups, or single servers, a session starts with, and start new sessions with `ccpick --new`. Groups live in one YAML file or a folder of JSON files (see [MCP server selection](#mcp-server-selection))
 - Head+tail parsing never loads multi-MB transcripts fully; results cached by mtime+size so repeat launches are instant
 - Zero third-party dependencies (Python 3 standard library), works on Windows and POSIX
 - Delete a session to a recoverable trash folder (`Delete` key); browse/restore trash with `--trash`; auto-purges after a configurable retention period
@@ -60,6 +60,7 @@ session interactively, then resumes it in its original directory.
 
 - Python 3.8+
 - `claude` CLI on `PATH`
+- PyYAML, only for a YAML MCP config (`CCPICK_CONFIG`)
 
 ## Usage
 
@@ -94,8 +95,46 @@ python ccpick.py --refresh       # ignore the cache and rescan
 
 ## MCP server selection
 
-Off unless `CCPICK_MCP_DIR` is set. Point it at a folder of MCP config files,
-one per group, each in the shape Claude Code's `--mcp-config` reads:
+Off unless `CCPICK_CONFIG` or `CCPICK_MCP_DIR` is set.
+
+### YAML config (`CCPICK_CONFIG`)
+
+One file holds the settings and every group. A server belongs to the group it
+is listed under; a server's settings are what Claude Code's `--mcp-config`
+takes. Reading it needs PyYAML (`python -m pip install pyyaml`).
+
+```yaml
+default: [core]                       # groups preselected for a new folder
+secrets: ~/.claude/mcp/secrets.env    # optional, see below
+prelaunch: start-shared-servers -q    # optional, see below
+
+groups:
+  core:
+    github:
+      type: http
+      url: https://api.githubcopilot.com/mcp/
+      headers:
+        Authorization: ${GITHUB_PAT}
+  homelab:
+    home-assistant:
+      command: uvx
+      args: [ha-mcp@latest]
+      env:
+        HOMEASSISTANT_TOKEN: ${HA_TOKEN}
+
+off:                                  # kept here, never offered
+  obsidian:
+    command: uvx
+    args: [mcp-obsidian]
+```
+
+Groups appear in file order. Quote values that start with `{` or contain
+`: `. `ccpick --new --list-mcp` prints the groups as ccpick reads them.
+
+### JSON folder (`CCPICK_MCP_DIR`)
+
+Without PyYAML, point `CCPICK_MCP_DIR` at a folder with one JSON file per
+group instead; `CCPICK_CONFIG` wins when both are set:
 
 ```
 mcp/
@@ -103,6 +142,8 @@ mcp/
   homelab.json    {"mcpServers": {"home-assistant": {...}}}
   _off.json       files starting with "_" are never offered
 ```
+
+### The panel
 
 Choosing a session then opens a panel listing the groups. Expand a group to
 pick single servers. ccpick writes one temporary config holding only the
@@ -127,14 +168,15 @@ and nothing listens on the port. The selection is saved per folder in
 `~/.claude/ccpick-mcp.json` and preselected next time; a folder with no saved
 selection starts with the default groups.
 
-Environment variables:
+Settings (YAML key, or environment variable; a set variable overrides the YAML):
 
-| Variable | Meaning |
-| --- | --- |
-| `CCPICK_MCP_DIR` | folder of group files; turns the feature on |
-| `CCPICK_MCP_DEFAULT` | comma-separated default groups (default: `core`) |
-| `CCPICK_SECRETS` | `KEY=VALUE` file loaded into Claude Code's environment only, for `${VAR}` references |
-| `CCPICK_PRELAUNCH` | command run before launch when a chosen server is an HTTP server on this machine, for example a script that starts shared servers |
+| YAML | Variable | Meaning |
+| --- | --- | --- |
+| | `CCPICK_CONFIG` | the YAML file; turns the feature on |
+| | `CCPICK_MCP_DIR` | folder of JSON group files, when no YAML is used |
+| `default` | `CCPICK_MCP_DEFAULT` | default groups (default: `core`); a list in YAML, comma-separated in the variable |
+| `secrets` | `CCPICK_SECRETS` | `KEY=VALUE` file loaded into Claude Code's environment only, for `${VAR}` references |
+| `prelaunch` | `CCPICK_PRELAUNCH` | command run before launch when a chosen server is an HTTP server on this machine, for example a script that starts shared servers; a leading `~` in its parts is expanded |
 
 ### New sessions: `ccpick --new`
 

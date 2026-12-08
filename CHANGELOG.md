@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.4.0
+
+- YAML MCP config: `CCPICK_CONFIG` names one file with `default`, `secrets`, `prelaunch`, the `groups` and an `off` section; groups keep file order. Needs PyYAML; a clear error says so when it is missing
+- `CCPICK_MCP_DIR` with JSON group files still works; `CCPICK_CONFIG` wins when both are set, and the `CCPICK_MCP_DEFAULT`, `CCPICK_SECRETS` and `CCPICK_PRELAUNCH` variables override the YAML
+- `--list-mcp` shows which config was read and the default groups
+- A server listed in two groups is reported at load
+
 ## v0.3.0
 
 - MCP server picker, off unless `CCPICK_MCP_DIR` points at a folder of group config files: choosing a session opens a panel to select groups or single servers (Space, Right/Left, `a`, `0`, `d`, `s` for strict mode), saved per folder in `~/.claude/ccpick-mcp.json`
