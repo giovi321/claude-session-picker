@@ -765,5 +765,145 @@ class ConfigLaunchTests(unittest.TestCase):
             self.assertEqual(calls[0][0], ["pre-cmd", "-q"])
             self.assertEqual(calls[1][1]["env"]["TOK"], "1")
 
+
+class FolderPromptTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        for d in ("alpha", "alpine", "beta", ".hid"):
+            os.mkdir(os.path.join(self.root, d))
+        open(os.path.join(self.root, "file.txt"), "w").close()
+        self._saved = (ccpick.read_key, ccpick._write)
+        ccpick._write = lambda s: None
+
+    def tearDown(self):
+        ccpick.read_key, ccpick._write = self._saved
+        self.tmp.cleanup()
+
+    def p(self, frag):
+        return os.path.join(self.root, frag)
+
+    def test_complete_common_prefix(self):
+        self.assertEqual(ccpick.complete_path(self.p("al")), self.p("alp"))
+
+    def test_complete_unique_adds_separator(self):
+        self.assertEqual(ccpick.complete_path(self.p("alph")), self.p("alpha") + os.sep)
+
+    def test_complete_no_match_unchanged(self):
+        self.assertEqual(ccpick.complete_path(self.p("zz")), self.p("zz"))
+
+    def test_complete_ignores_files(self):
+        self.assertEqual(ccpick.complete_path(self.p("fi")), self.p("fi"))
+
+    def test_complete_hidden_only_with_dot(self):
+        self.assertEqual(ccpick.complete_path(self.p(".")), self.p(".hid") + os.sep)
+        self.assertEqual(ccpick.complete_path(self.root + os.sep), self.root + os.sep)
+
+    def test_complete_unreadable_dir_unchanged(self):
+        t = self.p("nope") + os.sep + "x"
+        self.assertEqual(ccpick.complete_path(t), t)
+
+    def test_resolve_folder(self):
+        self.assertEqual(ccpick.resolve_folder("sub", self.root), os.path.join(self.root, "sub"))
+        self.assertEqual(ccpick.resolve_folder(" ~ ", self.root), os.path.expanduser("~"))
+        self.assertEqual(ccpick.resolve_folder(self.p("beta") + os.sep, "/x"), self.p("beta"))
+
+    def test_path_prompt_edit_and_accept(self):
+        it = iter(["x", ccpick.K_BS, "a", ccpick.K_ENTER])
+        ccpick.read_key = lambda: next(it)
+        self.assertEqual(ccpick.path_prompt("/p/", 80), "/p/a")
+
+    def test_path_prompt_tab_completes(self):
+        it = iter([ccpick.K_TAB, ccpick.K_ENTER])
+        ccpick.read_key = lambda: next(it)
+        self.assertEqual(ccpick.path_prompt(self.p("be"), 80), self.p("beta") + os.sep)
+
+    def test_path_prompt_esc(self):
+        ccpick.read_key = lambda: ccpick.K_ESC
+        self.assertIsNone(ccpick.path_prompt("/p/", 80))
+
+
+class _NoRaw:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        pass
+
+
+class FolderKeyTests(unittest.TestCase):
+    """`.` then `c` / `f` in the session list, driven by scripted keys."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        os.mkdir(os.path.join(self.root, "there"))
+        open(os.path.join(self.root, "afile"), "w").close()
+        self._saved = (ccpick.read_key, ccpick._write, ccpick._RawInput,
+                       ccpick.enable_vt_windows, sys.stdin, sys.stdout)
+        ccpick._write = lambda s: None
+        ccpick._RawInput = _NoRaw
+        ccpick.enable_vt_windows = lambda: None
+        tty_in, tty_out = io.StringIO(), io.StringIO()
+        tty_in.isatty = tty_out.isatty = lambda: True
+        sys.stdin, sys.stdout = tty_in, tty_out
+        self.calls = []
+        self.meta = {"sessionId": "s1", "cwd": "/elsewhere", "title": "t", "lastTs": "",
+                     "firstPrompt": "", "summary": "", "gitBranch": "", "path": "x"}
+
+    def tearDown(self):
+        (ccpick.read_key, ccpick._write, ccpick._RawInput,
+         ccpick.enable_vt_windows, sys.stdin, sys.stdout) = self._saved
+        self.tmp.cleanup()
+
+    def on_pick(self, action, meta):
+        self.calls.append((action, meta))
+        return "ok"
+
+    def run_keys(self, keys, query="zzz"):
+        it = iter(keys)
+        ccpick.read_key = lambda: next(it)
+        return ccpick.interactive_select([self.meta], initial_query=query, on_pick=self.on_pick)
+
+    def typed(self, path):
+        # Clear the prefilled current folder, then type ``path``.
+        return [ccpick.K_BS] * (len(os.getcwd()) + 1) + list(path) + [ccpick.K_ENTER]
+
+    def test_current_folder_with_no_matches(self):
+        self.assertEqual(self.run_keys([".", "c"]), "ok")
+        self.assertEqual(self.calls, [("new", ccpick.new_meta(os.getcwd()))])
+
+    def test_other_folder(self):
+        there = os.path.join(self.root, "there")
+        self.assertEqual(self.run_keys([".", "f"] + self.typed(there)), "ok")
+        self.assertEqual(self.calls[0][1]["cwd"], there)
+
+    def test_missing_folder_declined(self):
+        new = os.path.join(self.root, "new", "deep")
+        self.assertIsNone(self.run_keys([".", "f"] + self.typed(new) + ["n", ccpick.K_ESC]))
+        self.assertFalse(os.path.exists(new))
+        self.assertEqual(self.calls, [])
+
+    def test_missing_folder_created(self):
+        new = os.path.join(self.root, "new", "deep")
+        self.assertEqual(self.run_keys([".", "f"] + self.typed(new) + ["y"]), "ok")
+        self.assertTrue(os.path.isdir(new))
+        self.assertEqual(self.calls[0][1]["cwd"], new)
+
+    def test_file_is_refused(self):
+        f = os.path.join(self.root, "afile")
+        self.assertIsNone(self.run_keys([".", "f"] + self.typed(f) + [ccpick.K_ESC]))
+        self.assertEqual(self.calls, [])
+
+    def test_prompt_esc_returns_to_list(self):
+        self.assertIsNone(self.run_keys([".", "f", ccpick.K_ESC, ccpick.K_ESC]))
+        self.assertEqual(self.calls, [])
+
+    def test_trash_mode_ignores_keys(self):
+        it = iter([".", "c", ccpick.K_ESC])
+        ccpick.read_key = lambda: next(it)
+        self.assertIsNone(ccpick.interactive_select([self.meta], initial_query="zzz", trash_mode=True))
+
+
 if __name__ == "__main__":
     unittest.main()
