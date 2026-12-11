@@ -999,7 +999,8 @@ def render(display_rows, sel, cursor, top, query, sort_mode, height, cols,
     # Footer line 1: action prompt / transient notice / detail of highlighted row.
     out.append(CSI + "2K")
     if action_mode:
-        extra = "  [r]esume with last servers  [n]ew session here" if launch_keys else ""
+        extra = ("  [r]esume with last servers  [n]ew session here"
+                 "  [c]urrent folder  [f]older..." if launch_keys else "")
         out.append(BOLD + clip("· [p]in  [b]ookmark" + extra + "   Esc", cols) + RESET + "\r\n")
     elif notice:
         out.append(BOLD + clip("· " + notice, cols) + RESET + "\r\n")
@@ -1032,6 +1033,63 @@ def confirm_prompt(message, cols):
     sys.stdout.flush()
     key = read_key()
     return key in ("y", "Y")
+
+
+def complete_path(text):
+    """Tab completion for a folder path: extend ``text`` to the longest
+    common prefix of the subfolders it matches, adding a separator when only
+    one matches. Folders starting with '.' are offered only when the typed
+    fragment does. Returns ``text`` unchanged when nothing matches."""
+    cut = max(text.rfind(os.sep), text.rfind(os.altsep) if os.altsep else -1)
+    head, frag = text[:cut + 1], text[cut + 1:]
+    folder = os.path.expanduser(head) if head else os.getcwd()
+    fold = (lambda s: s.lower()) if os.name == "nt" else (lambda s: s)
+    try:
+        names = [e.name for e in os.scandir(folder) if e.is_dir()]
+    except OSError:
+        return text
+    names = [n for n in names
+             if fold(n).startswith(fold(frag)) and (frag.startswith(".") or not n.startswith("."))]
+    if not names:
+        return text
+    if len(names) == 1:
+        return head + names[0] + os.sep
+    prefix = os.path.commonprefix([fold(n) for n in names])
+    # Keep the folder's own spelling for the completed part.
+    return head + frag + names[0][len(frag):len(prefix)]
+
+
+def resolve_folder(text, base):
+    """The absolute folder for a typed path; relative paths resolve
+    against ``base``."""
+    return os.path.abspath(os.path.join(base, os.path.expanduser(text.strip())))
+
+
+def path_prompt(initial, cols):
+    """One-line folder prompt in the footer, prefilled with ``initial``.
+    Tab completes, Enter returns the text, Esc or Ctrl-C returns None."""
+    text = initial
+    while True:
+        label = "New session in: "
+        shown = text[-max(1, cols - len(label) - 2):]
+        _write("\r" + CSI + "2K" + BOLD + label + RESET + shown + DIM + "▏" + RESET)
+        sys.stdout.flush()
+        key = read_key()
+        if key in (K_ESC, K_CTRLC):
+            return None
+        if key == K_ENTER:
+            return text
+        if key == K_BS:
+            text = text[:-1]
+        elif key == K_TAB:
+            text = complete_path(text)
+        elif isinstance(key, str) and len(key) == 1 and key.isprintable():
+            text += key
+
+
+def new_meta(cwd):
+    """A stand-in for a session row, for a new session in ``cwd``."""
+    return {"cwd": cwd, "title": "", "sessionId": None}
 
 
 # --------------------------------------------------------------------------- #
@@ -1539,6 +1597,29 @@ def interactive_select(metas, initial_query="", sort_mode="recent",
                     action_mode = False
                     if view and on_pick is not None and key in ("r", "n"):
                         res = on_pick("quick" if key == "r" else "new", view[cursor])
+                        if res is not None:
+                            return res
+                        continue
+                    if on_pick is not None and key in ("c", "f"):
+                        here = os.getcwd()
+                        folder = here
+                        if key == "f":
+                            typed = path_prompt(here + os.sep, cols)
+                            if typed is None:
+                                continue
+                            folder = resolve_folder(typed, here)
+                            if os.path.exists(folder) and not os.path.isdir(folder):
+                                notice = f"not a folder: {folder}"
+                                continue
+                            if not os.path.exists(folder):
+                                if not confirm_prompt(f'Create "{folder}"? y/N', cols):
+                                    continue
+                                try:
+                                    os.makedirs(folder)
+                                except OSError as e:
+                                    notice = f"could not create: {e}"
+                                    continue
+                        res = on_pick("new", new_meta(folder))
                         if res is not None:
                             return res
                         continue

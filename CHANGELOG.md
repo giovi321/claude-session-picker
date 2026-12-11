@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.5.0
+
+- `.` then `c` in the session list starts a new session in the current folder, and `.` then `f` in a typed folder (Tab completes subfolders, a missing folder is created after a y/N prompt); both open the MCP panel and work when the filter matches nothing
+
 ## v0.4.0
 
 - YAML MCP config: `CCPICK_CONFIG` names one file with `default`, `secrets`, `prelaunch`, the `groups` and an `off` section; groups keep file order. Needs PyYAML; a clear error says so when it is missing

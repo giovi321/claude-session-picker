@@ -91,6 +91,8 @@ python ccpick.py --refresh       # ignore the cache and rescan
 | `.` then `b` | save / unsave the highlighted session ("save for later" group) |
 | `.` then `r` | resume with the MCP servers last used in that folder, skipping the server panel |
 | `.` then `n` | start a new session in the highlighted session's folder |
+| `.` then `c` | start a new session in the current folder (where ccpick was started) |
+| `.` then `f` | start a new session in a folder you type, prefilled with the current folder; Tab completes, a missing folder is created after a y/N prompt |
 | Esc / Ctrl-C | cancel |
 
 ## MCP server selection
